@@ -91,6 +91,11 @@ const isIpHost = (host: string) => {
 
 const normalizeHost = (host: string) => host.replace(/^127\.0\.0\.1/, "localhost");
 
+const stripDefaultPort = (host: string): string => {
+	const defaultPort = config.secure ? ":443" : ":80";
+	return host.endsWith(defaultPort) ? host.slice(0, -defaultPort.length) : host;
+};
+
 const normalizePath = (pathname: string) => pathname.endsWith("/") && pathname.length > 1 ? pathname.slice(0, -1) : pathname;
 
 const withCors = (response: Response, origin: string, requestHeaders?: string | null) => {
@@ -125,8 +130,9 @@ const main = async () => {
 		logger.debug(`Incoming request for host: "${hostDomain}", origin: "${origin}", path: "${pathname}"`);
 
 		const domainHandlers = handlers.filter((handler) => {
-			const cleanHost = hostDomain.replace(/^https?:\/\//, "");
-			const matchesDomain = handler.domain === hostDomain || handler.domain === cleanHost || normalizeHost(handler.domain) === normalizeHost(cleanHost);
+			const cleanHost = stripDefaultPort(hostDomain.replace(/^https?:\/\//, "").toLowerCase());
+			const cleanHandlerDomain = stripDefaultPort(handler.domain.toLowerCase());
+			const matchesDomain = handler.domain === hostDomain || cleanHandlerDomain === cleanHost || normalizeHost(cleanHandlerDomain) === normalizeHost(cleanHost);
 			if (!matchesDomain) return false;
 
 			if (!handler.origin) {
@@ -157,7 +163,7 @@ const main = async () => {
 		if (request.method === "OPTIONS") {
 			if (handler) return withCors(new Response(null, { status: 204 }), origin, requestHeaders);
 			else {
-				logger.debug(`No handler found for request to "${hostDomain || origin}${pathname}". Method Not Allowed.`);
+				logger.warn(`No handler found for request to "${hostDomain || origin}${pathname}". Method Not Allowed.`);
 				return withCors(new Response("Method Not Allowed", { status: 405 }), origin, requestHeaders);
 			}
 		}
@@ -172,7 +178,7 @@ const main = async () => {
 			}
 		}
 
-		logger.debug(`No handler found for "${hostDomain}${pathname}", redirecting to fallback.`);
+		logger.warn(`No handler found for "${hostDomain}${pathname}", redirecting to fallback.`);
 		return withCors(Response.redirect(config.fallback, 302), origin, requestHeaders);
 	};
 
@@ -181,6 +187,12 @@ const main = async () => {
 		const match = handler.domain.match(/:(\d+)$/);
 		if (match) ports.add(parseInt(match[1] ?? "", 10));
 	}
+
+	const disconnectErrorCodes = new Set(["ECONNRESET", "EPIPE", "ERR_STREAM_DESTROYED", "ERR_STREAM_PREMATURE_CLOSE", "ERR_STREAM_UNABLE_TO_PIPE"]);
+
+	const isDisconnectError = (error: unknown): boolean => {
+		return typeof error === "object" && error !== null && disconnectErrorCodes.has((error as { code?: string }).code ?? "");
+	};
 
 	const listener = (request: IncomingMessage, response: ServerResponse) => {
 		let webRequest: Request;
@@ -227,6 +239,14 @@ const main = async () => {
 			if (!webResponse.body || webResponse.status === 204 || webResponse.status === 304) response.end();
 			else await pipeline(Readable.fromWeb(webResponse.body as Parameters<typeof Readable.fromWeb>[0]), response);
 		}).catch((error) => {
+			// The client can abort a request (long-polling, navigation, retries) before the
+			// response is fully written. Node then rejects the pipeline with a stream error.
+			if (response.destroyed || response.writableEnded || isDisconnectError(error)) {
+				if (!response.destroyed) response.destroy();
+				logger.debug("Client disconnected before the response was fully written.");
+				return;
+			}
+
 			logger.error("Failed to write response.", error);
 			if (response.headersSent) response.destroy();
 			else {
@@ -241,8 +261,8 @@ const main = async () => {
 		let key: string;
 		try {
 			[cert, key] = await Promise.all([
-				readFile(secrets.ssl.keyPath, "utf8"),
-				readFile(secrets.ssl.certPath, "utf8")
+				readFile(secrets.ssl.certPath, "utf8"),
+				readFile(secrets.ssl.keyPath, "utf8")
 			]);
 		} catch (error) {
 			logger.error("Failed to read SSL certificates.", error);
